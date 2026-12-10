@@ -7,18 +7,24 @@ import {
   TouchableOpacity,
   ScrollView,
   PanResponder,
+  Keyboard,
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('control'); // 'control' nebo 'touchpad'
+  const [activeTab, setActiveTab] = useState('control');
   const [pcIp, setPcIp] = useState('');
   const [status, setStatus] = useState('Zadej IP adresu svého PC');
   const [lastText, setLastText] = useState('');
   const [wsConnected, setWsConnected] = useState(false);
+  const [textToType, setTextToType] = useState('');
 
-  // Při spuštění aplikace načte naposledy uloženou IP adresu
+  const wsRef = useRef(null);
+  const lastPos = useRef({ x: 0, y: 0 });
+  const hasMoved = useRef(false);
+
+  // Načte uloženou IP adresu při startu
   useEffect(() => {
     AsyncStorage.getItem('pc_ip')
       .then((savedIp) => {
@@ -30,18 +36,12 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // Při psaní do políčka novou IP adresu rovnou uloží do paměti iPhonu
   const handleIpChange = (text) => {
     setPcIp(text);
     AsyncStorage.setItem('pc_ip', text).catch(() => {});
   };
 
-  // Reference pro otevřené WebSocket spojení a sledování prstu
-  const wsRef = useRef(null);
-  const lastPos = useRef({ x: 0, y: 0 });
-  const hasMoved = useRef(false);
-
-  // Automaticky připojí/odpojí WebSocket při přepnutí na záložku Touchpad
+  // WebSocket pro Touchpad
   useEffect(() => {
     if (activeTab !== 'touchpad') {
       if (wsRef.current) {
@@ -81,19 +81,19 @@ export default function App() {
     };
   }, [activeTab, pcIp]);
 
-  // Pomocná funkce pro odeslání kliknutí myší
   const sendMouseClick = (button) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'click', button }));
     }
   };
 
-  // Ovladač dotykové plochy (sleduje tažení prstem i krátké klepnutí)
   const panResponder = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
       onPanResponderGrant: () => {
+        // Při dotyku plochy touchpadu schová vysunutou klávesnici
+        Keyboard.dismiss();
         lastPos.current = { x: 0, y: 0 };
         hasMoved.current = false;
       },
@@ -106,7 +106,6 @@ export default function App() {
           hasMoved.current = true;
         }
 
-        // Citlivost touchpadu (1.8 = o něco rychlejší pohyb kurzoru)
         const moveX = Math.round(deltaX * 1.8);
         const moveY = Math.round(deltaY * 1.8);
 
@@ -121,7 +120,6 @@ export default function App() {
         }
       },
       onPanResponderRelease: () => {
-        // Pokud jsi prstem nehýbal, bere se to jako levé kliknutí
         if (
           !hasMoved.current &&
           wsRef.current &&
@@ -211,9 +209,31 @@ export default function App() {
     }
   };
 
+  // Nová funkce: pošle napsaný text přímo na obrazovku Windows
+  const sendTextToPc = async () => {
+    const cleanIp = pcIp.trim();
+    if (!cleanIp || !textToType) return;
+
+    try {
+      const response = await fetch(`http://${cleanIp}:8000/type`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: textToType }),
+      });
+
+      if (response.ok) {
+        setTextToType('');
+        setStatus('Text napsán na PC!');
+      } else {
+        setStatus('PC odmítlo text.');
+      }
+    } catch (error) {
+      setStatus('Chyba spojení. Restartoval jsi Windows server?');
+    }
+  };
+
   return (
     <View style={styles.root}>
-      {/* Horní hlavička a přepínač záložek */}
       <View style={styles.header}>
         <Text style={styles.title}>iLink</Text>
         <View style={styles.tabBar}>
@@ -227,12 +247,11 @@ export default function App() {
             style={[styles.tabButton, activeTab === 'touchpad' && styles.tabActive]}
             onPress={() => setActiveTab('touchpad')}
           >
-            <Text style={styles.tabText}>Touchpad</Text>
+            <Text style={styles.tabText}>Touchpad & Psaní</Text>
           </TouchableOpacity>
         </View>
       </View>
 
-      {/* ZÁLOŽKA 1: Schránka a ovládání */}
       {activeTab === 'control' ? (
         <ScrollView
           contentContainerStyle={styles.scrollContent}
@@ -323,7 +342,6 @@ export default function App() {
           </View>
         </ScrollView>
       ) : (
-        /* ZÁLOŽKA 2: Bezdrátový Touchpad */
         <View style={styles.touchpadContainer}>
           <View style={styles.connectionRow}>
             <View
@@ -333,11 +351,49 @@ export default function App() {
               ]}
             />
             <Text style={styles.connectionText}>
-              {wsConnected ? 'Připojeno – pohybuj prstem po ploše' : status}
+              {wsConnected ? 'Připojeno k PC' : status}
             </Text>
           </View>
 
-          {/* Samotná dotyková plocha */}
+          {/* Nové pole pro bezdrátové psaní */}
+          <View style={styles.keyboardRow}>
+            <TextInput
+              style={styles.keyboardInput}
+              placeholder="Napiš text do PC..."
+              placeholderTextColor="#666"
+              value={textToType}
+              onChangeText={setTextToType}
+              returnKeyType="send"
+              onSubmitEditing={sendTextToPc}
+            />
+            <TouchableOpacity style={styles.sendButton} onPress={sendTextToPc}>
+              <Text style={styles.buttonText}>Poslat</Text>
+            </TouchableOpacity>
+          </View>
+
+          {/* Rychlé klávesy */}
+          <View style={styles.quickKeysRow}>
+            <TouchableOpacity
+              style={styles.quickKey}
+              onPress={() => sendCommand('backspace', 'Smazat')}
+            >
+              <Text style={styles.quickKeyText}>⌫ Smazat</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.quickKey}
+              onPress={() => sendCommand('enter', 'Enter')}
+            >
+              <Text style={styles.quickKeyText}>↵ Enter</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.quickKey}
+              onPress={() => sendCommand('esc', 'Esc')}
+            >
+              <Text style={styles.quickKeyText}>Esc</Text>
+            </TouchableOpacity>
+          </View>
+
+          {/* Touchpad */}
           <View style={styles.touchpadArea} {...panResponder.panHandlers}>
             <Text style={styles.touchpadHint}>Touchpad</Text>
             <Text style={styles.touchpadSubhint}>
@@ -345,7 +401,6 @@ export default function App() {
             </Text>
           </View>
 
-          {/* Levé a pravé tlačítko myši */}
           <View style={styles.mouseButtonsRow}>
             <TouchableOpacity
               style={styles.mouseButton}
@@ -506,13 +561,13 @@ const styles = StyleSheet.create({
   },
   touchpadContainer: {
     flex: 1,
-    padding: 20,
-    paddingBottom: 34,
+    padding: 16,
+    paddingBottom: 30,
   },
   connectionRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: 14,
+    marginBottom: 10,
   },
   dot: {
     width: 10,
@@ -524,6 +579,48 @@ const styles = StyleSheet.create({
     color: '#cccccc',
     fontSize: 14,
   },
+  keyboardRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 10,
+  },
+  keyboardInput: {
+    flex: 1,
+    backgroundColor: '#1e1e1e',
+    color: '#ffffff',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    fontSize: 15,
+    borderWidth: 1,
+    borderColor: '#333336',
+  },
+  sendButton: {
+    backgroundColor: '#0a84ff',
+    paddingHorizontal: 18,
+    borderRadius: 12,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  quickKeysRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 12,
+  },
+  quickKey: {
+    flex: 1,
+    backgroundColor: '#242426',
+    paddingVertical: 10,
+    borderRadius: 10,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#333336',
+  },
+  quickKeyText: {
+    color: '#e5e5ea',
+    fontSize: 13,
+    fontWeight: '600',
+  },
   touchpadArea: {
     flex: 1,
     backgroundColor: '#1c1c1e',
@@ -532,7 +629,7 @@ const styles = StyleSheet.create({
     borderColor: '#333336',
     justifyContent: 'center',
     alignItems: 'center',
-    marginBottom: 14,
+    marginBottom: 12,
   },
   touchpadHint: {
     color: '#48484a',
@@ -551,7 +648,7 @@ const styles = StyleSheet.create({
   mouseButton: {
     flex: 1,
     backgroundColor: '#242426',
-    paddingVertical: 18,
+    paddingVertical: 16,
     borderRadius: 14,
     alignItems: 'center',
     borderWidth: 1,

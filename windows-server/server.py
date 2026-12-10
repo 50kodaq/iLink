@@ -1,5 +1,6 @@
 import socket
 import ctypes
+import time
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -7,9 +8,7 @@ import pyperclip
 import pyautogui
 import uvicorn
 
-# Odstraní výchozí 0.1s pauzu po každém pohybu myši, aby byl kurzor plynulý
 pyautogui.PAUSE = 0
-# Vypne nouzové zastavení, když kurzorem najedeš úplně do rohu obrazovky
 pyautogui.FAILSAFE = False
 
 app = FastAPI()
@@ -26,6 +25,10 @@ class ClipboardData(BaseModel):
 
 class ControlCommand(BaseModel):
     action: str
+
+# Nová "obálka" pro text, který chceš napsat na PC
+class TypeTextData(BaseModel):
+    text: str
 
 def get_local_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -55,6 +58,7 @@ def set_clipboard(data: ClipboardData):
 
 @app.post("/control")
 def control_pc(cmd: ControlCommand):
+    # Přidali jsme enter, backspace, space a esc
     allowed_keys = [
         "volumeup",
         "volumedown",
@@ -62,6 +66,10 @@ def control_pc(cmd: ControlCommand):
         "playpause",
         "nexttrack",
         "prevtrack",
+        "enter",
+        "backspace",
+        "space",
+        "esc",
     ]
 
     if cmd.action in allowed_keys:
@@ -76,7 +84,34 @@ def control_pc(cmd: ControlCommand):
 
     return {"status": "error", "message": "Neznámý příkaz"}
 
-# Nová živá linka (WebSocket) pro plynulé ovládání myši
+# Nová adresa pro psaní textu s plnou podporou české diakritiky
+@app.post("/type")
+def type_text(data: TypeTextData):
+    if not data.text:
+        return {"status": "ok"}
+
+    # Záloha aktuální schránky (kdyby v ní byl třeba obrázek, try/except zabrání pádu)
+    try:
+        old_clipboard = pyperclip.paste()
+    except Exception:
+        old_clipboard = ""
+
+    try:
+        pyperclip.copy(data.text)
+        time.sleep(0.05)
+        pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.05)
+    finally:
+        # Vrácení původního textu zpět do schránky
+        if old_clipboard:
+            try:
+                pyperclip.copy(old_clipboard)
+            except Exception:
+                pass
+
+    print(f"Napsáno na PC: {data.text}")
+    return {"status": "ok"}
+
 @app.websocket("/ws/mouse")
 async def mouse_websocket(websocket: WebSocket):
     await websocket.accept()
