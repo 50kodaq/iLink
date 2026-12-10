@@ -5,14 +5,15 @@ import socket
 import ctypes
 import time
 import asyncio
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, Request
+import threading
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, HTMLResponse
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 import pyperclip
 import pyautogui
 import mss
-from PIL import Image
+from PIL import Image, ImageDraw
 import uvicorn
 
 pyautogui.PAUSE = 0
@@ -50,17 +51,56 @@ def get_local_ip():
         s.close()
     return ip
 
-def capture_screen_jpeg(quality: int = 55) -> bytes:
-    """Vyfotí hlavní monitor, zmenší ho na HD rozlišení a převede na JPEG."""
+# Rychlé vlákno na pozadí: otevře monitor jen JEDNOU a neustále připravuje nejnovější snímek
+def screen_capture_worker(stop_event: threading.Event, state: dict, mode: str):
+    max_width = 960 if mode == "fast" else 1440
+    jpeg_quality = 45 if mode == "fast" else 65
+    resample = getattr(Image, "Resampling", Image).BILINEAR
+
     with mss.mss() as sct:
-        # monitors[1] je hlavní monitor (monitors[0] jsou všechny monitory dohromady)
         monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-        raw = sct.grab(monitor)
-        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-        img.thumbnail((1280, 720))
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=quality)
-        return buf.getvalue()
+        mon_left = monitor["left"]
+        mon_top = monitor["top"]
+
+        while not stop_event.is_set():
+            t0 = time.perf_counter()
+            try:
+                raw = sct.grab(monitor)
+                img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+                if raw.width > max_width:
+                    scale = max_width / raw.width
+                    new_size = (max_width, int(raw.height * scale))
+                    img = img.resize(new_size, resample)
+                else:
+                    scale = 1.0
+
+                # Dokreslí kurzor myši, aby byl na mobilu jasně vidět
+                mx, my = pyautogui.position()
+                cx = int((mx - mon_left) * scale)
+                cy = int((my - mon_top) * scale)
+                if 0 <= cx < img.width and 0 <= cy < img.height:
+                    draw = ImageDraw.Draw(img)
+                    r = 5
+                    draw.ellipse(
+                        (cx - r, cy - r, cx + r, cy + r),
+                        fill="white",
+                        outline="black",
+                        width=2,
+                    )
+
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=jpeg_quality, subsampling=2)
+                state["frame"] = buf.getvalue()
+                state["seq"] += 1
+            except Exception:
+                time.sleep(0.05)
+
+            # Cíl cca 35 FPS, aby byl přenos plynulý, ale nepřetěžoval procesor
+            elapsed = time.perf_counter() - t0
+            sleep_time = 0.028 - elapsed
+            if sleep_time > 0:
+                time.sleep(sleep_time)
 
 @app.get("/")
 def status():
@@ -155,36 +195,49 @@ def upload_file(file: UploadFile = File(...)):
     print(f"Přijat soubor z iPhonu: {saved_name}")
     return {"status": "ok", "filename": saved_name}
 
-# Živý obrazový proud monitoru (MJPEG stream)
-@app.get("/screen/stream")
-async def screen_stream(request: Request):
-    async def frame_generator():
-        print("Přenos obrazovky spuštěn.")
-        try:
-            while True:
-                if await request.is_disconnected():
-                    break
-                frame = await asyncio.to_thread(capture_screen_jpeg)
-                yield (
-                    b"--frame\r\n"
-                    b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
-                )
-                await asyncio.sleep(0.08)
-        except asyncio.CancelledError:
-            pass
-        finally:
-            print("Přenos obrazovky ukončen.")
+# Rychlý WebSocket přenos obrazovky bez hromadění zpoždění
+@app.websocket("/ws/screen")
+async def screen_websocket(websocket: WebSocket, mode: str = "fast"):
+    await websocket.accept()
+    safe_mode = "hd" if mode == "hd" else "fast"
+    print(f"Přenos obrazovky spuštěn (režim: {safe_mode}).")
 
-    return StreamingResponse(
-        frame_generator(),
-        media_type="multipart/x-mixed-replace; boundary=frame",
-        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    stop_event = threading.Event()
+    state = {"frame": None, "seq": 0}
+    worker = threading.Thread(
+        target=screen_capture_worker,
+        args=(stop_event, state, safe_mode),
+        daemon=True,
     )
+    worker.start()
 
-# Jednoduchá stránka, která obrazovku vycentruje a dovolí přiblížení prsty
+    last_sent_seq = 0
+    try:
+        while True:
+            # Počkáme, až si iPhone řekne o další snímek (žádná fronta starých snímků)
+            await websocket.receive_text()
+
+            while (state["seq"] == last_sent_seq or state["frame"] is None) and worker.is_alive():
+                await asyncio.sleep(0.004)
+
+            if not worker.is_alive():
+                break
+
+            frame_bytes = state["frame"]
+            last_sent_seq = state["seq"]
+            await websocket.send_bytes(frame_bytes)
+    except (WebSocketDisconnect, Exception):
+        pass
+    finally:
+        stop_event.set()
+        worker.join(timeout=1.0)
+        print("Přenos obrazovky ukončen.")
+
+# Přehrávač obrazovky na HTML5 Canvas s živým ukazatelem FPS
 @app.get("/screen/view", response_class=HTMLResponse)
-def screen_view():
-    return """
+def screen_view(mode: str = "fast"):
+    safe_mode = "hd" if mode == "hd" else "fast"
+    html = """
     <!DOCTYPE html>
     <html>
       <head>
@@ -195,23 +248,120 @@ def screen_view():
             padding: 0;
             width: 100%;
             height: 100%;
-            background-color: #000000;
+            background: #000000;
             display: flex;
             justify-content: center;
             align-items: center;
           }
-          img {
+          canvas {
             width: 100%;
             height: 100%;
             object-fit: contain;
+            display: block;
+          }
+          #fps {
+            position: fixed;
+            top: 10px;
+            left: 12px;
+            background: rgba(0, 0, 0, 0.55);
+            color: #30d158;
+            font-family: -apple-system, sans-serif;
+            font-size: 12px;
+            font-weight: 600;
+            padding: 4px 8px;
+            border-radius: 6px;
+            pointer-events: none;
           }
         </style>
       </head>
       <body>
-        <img src="/screen/stream" alt="Obrazovka PC" />
+        <canvas id="screen"></canvas>
+        <div id="fps">Připojuji...</div>
+        <script>
+          const canvas = document.getElementById('screen');
+          const ctx = canvas.getContext('2d');
+          const fpsEl = document.getElementById('fps');
+          const mode = "__MODE__";
+          const wsProtocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+          const ws = new WebSocket(`${wsProtocol}//${location.host}/ws/screen?mode=${mode}`);
+          ws.binaryType = 'blob';
+
+          let frameCount = 0;
+          let lastFpsTime = performance.now();
+
+          function updateFps() {
+            frameCount++;
+            const now = performance.now();
+            if (now - lastFpsTime >= 1000) {
+              const fps = Math.round((frameCount * 1000) / (now - lastFpsTime));
+              fpsEl.textContent = fps + ' FPS';
+              frameCount = 0;
+              lastFpsTime = now;
+            }
+          }
+
+          function requestNext() {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send('next');
+            }
+          }
+
+          function drawWithImage(blob) {
+            const url = URL.createObjectURL(blob);
+            const img = new Image();
+            img.onload = () => {
+              if (canvas.width !== img.width || canvas.height !== img.height) {
+                canvas.width = img.width;
+                canvas.height = img.height;
+              }
+              ctx.drawImage(img, 0, 0);
+              URL.revokeObjectURL(url);
+              updateFps();
+              requestNext();
+            };
+            img.onerror = () => {
+              URL.revokeObjectURL(url);
+              requestNext();
+            };
+            img.src = url;
+          }
+
+          ws.onopen = () => {
+            fpsEl.textContent = 'Načítám...';
+            requestNext();
+          };
+
+          ws.onmessage = (event) => {
+            if (typeof createImageBitmap === 'function') {
+              createImageBitmap(event.data)
+                .then((bitmap) => {
+                  if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+                    canvas.width = bitmap.width;
+                    canvas.height = bitmap.height;
+                  }
+                  ctx.drawImage(bitmap, 0, 0);
+                  bitmap.close();
+                  updateFps();
+                  requestNext();
+                })
+                .catch(() => drawWithImage(event.data));
+            } else {
+              drawWithImage(event.data);
+            }
+          };
+
+          ws.onerror = () => {
+            fpsEl.textContent = 'Chyba spojení';
+          };
+
+          ws.onclose = () => {
+            fpsEl.textContent = 'Odpojeno';
+          };
+        </script>
       </body>
     </html>
     """
+    return html.replace("__MODE__", safe_mode)
 
 @app.websocket("/ws/mouse")
 async def mouse_websocket(websocket: WebSocket):
