@@ -11,6 +11,8 @@ import {
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as ImagePicker from 'expo-image-picker';
+import * as DocumentPicker from 'expo-document-picker';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('control');
@@ -19,12 +21,12 @@ export default function App() {
   const [lastText, setLastText] = useState('');
   const [wsConnected, setWsConnected] = useState(false);
   const [textToType, setTextToType] = useState('');
+  const [uploading, setUploading] = useState(false);
 
   const wsRef = useRef(null);
   const lastPos = useRef({ x: 0, y: 0 });
   const hasMoved = useRef(false);
 
-  // Načte uloženou IP adresu při startu
   useEffect(() => {
     AsyncStorage.getItem('pc_ip')
       .then((savedIp) => {
@@ -41,7 +43,6 @@ export default function App() {
     AsyncStorage.setItem('pc_ip', text).catch(() => {});
   };
 
-  // WebSocket pro Touchpad
   useEffect(() => {
     if (activeTab !== 'touchpad') {
       if (wsRef.current) {
@@ -92,7 +93,6 @@ export default function App() {
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
       onPanResponderGrant: () => {
-        // Při dotyku plochy touchpadu schová vysunutou klávesnici
         Keyboard.dismiss();
         lastPos.current = { x: 0, y: 0 };
         hasMoved.current = false;
@@ -185,6 +185,119 @@ export default function App() {
     }
   };
 
+  // Společná funkce pro odeslání souboru přes XMLHttpRequest (spolehlivé na iOS + ukazuje %)
+  const uploadFileToPc = (uri, fileName, mimeType) => {
+    return new Promise((resolve) => {
+      const cleanIp = pcIp.trim();
+      if (!cleanIp) {
+        setStatus('Nejdřív napiš IP adresu PC.');
+        resolve(false);
+        return;
+      }
+
+      setUploading(true);
+      setStatus(`Připravuji odeslání: ${fileName}...`);
+
+      const formData = new FormData();
+      formData.append('file', {
+        uri: uri,
+        name: fileName,
+        type: mimeType || 'application/octet-stream',
+      });
+
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `http://${cleanIp}:8000/upload`);
+
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable) {
+          const percent = Math.round((event.loaded / event.total) * 100);
+          setStatus(`Odesílám (${percent} %): ${fileName}`);
+        }
+      };
+
+      xhr.onload = () => {
+        setUploading(false);
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            const data = JSON.parse(xhr.responseText);
+            setStatus(`Hotovo! Uloženo na PC: ${data.filename}`);
+          } catch (e) {
+            setStatus(`Hotovo! Soubor ${fileName} uložen na PC.`);
+          }
+          resolve(true);
+        } else {
+          setStatus(`PC vrátilo chybu (${xhr.status}): ${xhr.responseText}`);
+          resolve(false);
+        }
+      };
+
+      xhr.onerror = () => {
+        setUploading(false);
+        setStatus('Chyba sítě při přenosu souboru na PC.');
+        resolve(false);
+      };
+
+      xhr.send(formData);
+    });
+  };
+
+  // Výběr fotky nebo videa z galerie iPhonu
+  const pickAndSendMedia = async () => {
+    try {
+      setStatus('Otevírám galerii...');
+      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) {
+        setStatus('Chybí povolení pro přístup k fotkám v Nastavení iPhonu.');
+        return;
+      }
+
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images', 'videos'],
+        quality: 1,
+      });
+
+      if (result.canceled) {
+        setStatus('Výběr fotky zrušen.');
+        return;
+      }
+
+      if (result.assets && result.assets.length > 0) {
+        const asset = result.assets[0];
+        const defaultExt = asset.type === 'video' ? 'mp4' : 'jpg';
+        const fileName = asset.fileName || `media_${Date.now()}.${defaultExt}`;
+        const mimeType =
+          asset.mimeType || (asset.type === 'video' ? 'video/mp4' : 'image/jpeg');
+        await uploadFileToPc(asset.uri, fileName, mimeType);
+      }
+    } catch (err) {
+      setUploading(false);
+      setStatus(`Chyba při výběru fotky: ${err.message}`);
+    }
+  };
+
+  // Výběr libovolného dokumentu z aplikace Soubory v iPhonu
+  const pickAndSendFile = async () => {
+    try {
+      setStatus('Otevírám Soubory...');
+      const result = await DocumentPicker.getDocumentAsync({
+        copyToCacheDirectory: true,
+      });
+
+      if (result.canceled) {
+        setStatus('Výběr souboru zrušen.');
+        return;
+      }
+
+      if (result.assets && result.assets.length > 0) {
+        const asset = result.assets[0];
+        await uploadFileToPc(asset.uri, asset.name, asset.mimeType);
+      }
+    } catch (err) {
+      setUploading(false);
+      setStatus(`Chyba při výběru souboru: ${err.message}`);
+    }
+  };
+
   const sendCommand = async (action, label) => {
     const cleanIp = pcIp.trim();
     if (!cleanIp) {
@@ -209,7 +322,6 @@ export default function App() {
     }
   };
 
-  // Nová funkce: pošle napsaný text přímo na obrazovku Windows
   const sendTextToPc = async () => {
     const cleanIp = pcIp.trim();
     if (!cleanIp || !textToType) return;
@@ -277,6 +389,35 @@ export default function App() {
               <Text style={styles.buttonText}>iPhone ➔ PC</Text>
             </TouchableOpacity>
           </View>
+
+          {/* Nová sekce: Vlastní AirDrop */}
+          <Text style={styles.sectionTitle}>Poslat na PC (AirDrop)</Text>
+          <View style={styles.row}>
+            <TouchableOpacity
+              style={[styles.buttonAirDrop, uploading && styles.buttonDisabled]}
+              onPress={pickAndSendMedia}
+              disabled={uploading}
+            >
+              <Text style={styles.buttonText}>
+                {uploading ? 'Odesílám...' : '📷 Fotka / Video'}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.buttonAirDrop, uploading && styles.buttonDisabled]}
+              onPress={pickAndSendFile}
+              disabled={uploading}
+            >
+              <Text style={styles.buttonText}>
+                {uploading ? 'Odesílám...' : '📁 Soubor'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+          <TouchableOpacity
+            style={styles.buttonSubtle}
+            onPress={() => sendCommand('open_uploads', 'Otevřena složka iLink na PC')}
+          >
+            <Text style={styles.subtleButtonText}>📂 Otevřít složku přijatých souborů na PC</Text>
+          </TouchableOpacity>
 
           <Text style={styles.sectionTitle}>Ovládání PC</Text>
           <View style={styles.row}>
@@ -355,7 +496,6 @@ export default function App() {
             </Text>
           </View>
 
-          {/* Nové pole pro bezdrátové psaní */}
           <View style={styles.keyboardRow}>
             <TextInput
               style={styles.keyboardInput}
@@ -371,7 +511,6 @@ export default function App() {
             </TouchableOpacity>
           </View>
 
-          {/* Rychlé klávesy */}
           <View style={styles.quickKeysRow}>
             <TouchableOpacity
               style={styles.quickKey}
@@ -393,7 +532,6 @@ export default function App() {
             </TouchableOpacity>
           </View>
 
-          {/* Touchpad */}
           <View style={styles.touchpadArea} {...panResponder.panHandlers}>
             <Text style={styles.touchpadHint}>Touchpad</Text>
             <Text style={styles.touchpadSubhint}>
@@ -476,7 +614,7 @@ const styles = StyleSheet.create({
     fontSize: 16,
     borderWidth: 1,
     borderColor: '#333333',
-    marginBottom: 24,
+    marginBottom: 22,
   },
   sectionTitle: {
     color: '#8e8e93',
@@ -484,6 +622,7 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     textTransform: 'uppercase',
     marginBottom: 10,
+    marginTop: 6,
   },
   row: {
     flexDirection: 'row',
@@ -503,6 +642,30 @@ const styles = StyleSheet.create({
     padding: 15,
     borderRadius: 12,
     alignItems: 'center',
+  },
+  buttonAirDrop: {
+    flex: 1,
+    backgroundColor: '#5e5ce6',
+    padding: 15,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  buttonDisabled: {
+    opacity: 0.5,
+  },
+  buttonSubtle: {
+    backgroundColor: '#1e1e24',
+    padding: 12,
+    borderRadius: 12,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#2c2c34',
+    marginBottom: 16,
+  },
+  subtleButtonText: {
+    color: '#c7c7cc',
+    fontSize: 14,
+    fontWeight: '500',
   },
   buttonControl: {
     flex: 1,

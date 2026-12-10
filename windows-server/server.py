@@ -1,7 +1,9 @@
+import os
+import shutil
 import socket
 import ctypes
 import time
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import pyperclip
@@ -10,6 +12,10 @@ import uvicorn
 
 pyautogui.PAUSE = 0
 pyautogui.FAILSAFE = False
+
+# Složka ve Windows, kam se budou ukládat soubory z iPhonu (Stažené soubory\iLink)
+UPLOAD_DIR = os.path.join(os.path.expanduser("~"), "Downloads", "iLink")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 app = FastAPI()
 
@@ -26,7 +32,6 @@ class ClipboardData(BaseModel):
 class ControlCommand(BaseModel):
     action: str
 
-# Nová "obálka" pro text, který chceš napsat na PC
 class TypeTextData(BaseModel):
     text: str
 
@@ -58,7 +63,6 @@ def set_clipboard(data: ClipboardData):
 
 @app.post("/control")
 def control_pc(cmd: ControlCommand):
-    # Přidali jsme enter, backspace, space a esc
     allowed_keys = [
         "volumeup",
         "volumedown",
@@ -82,15 +86,20 @@ def control_pc(cmd: ControlCommand):
         print("Počítač byl zamčen.")
         return {"status": "ok", "action": "lock"}
 
+    elif cmd.action == "open_uploads":
+        # Otevře na Windows okno Průzkumníka přímo ve složce s přijatými soubory
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        os.startfile(UPLOAD_DIR)
+        print(f"Otevřena složka: {UPLOAD_DIR}")
+        return {"status": "ok", "action": "open_uploads"}
+
     return {"status": "error", "message": "Neznámý příkaz"}
 
-# Nová adresa pro psaní textu s plnou podporou české diakritiky
 @app.post("/type")
 def type_text(data: TypeTextData):
     if not data.text:
         return {"status": "ok"}
 
-    # Záloha aktuální schránky (kdyby v ní byl třeba obrázek, try/except zabrání pádu)
     try:
         old_clipboard = pyperclip.paste()
     except Exception:
@@ -102,7 +111,6 @@ def type_text(data: TypeTextData):
         pyautogui.hotkey("ctrl", "v")
         time.sleep(0.05)
     finally:
-        # Vrácení původního textu zpět do schránky
         if old_clipboard:
             try:
                 pyperclip.copy(old_clipboard)
@@ -111,6 +119,30 @@ def type_text(data: TypeTextData):
 
     print(f"Napsáno na PC: {data.text}")
     return {"status": "ok"}
+
+# Nová adresa pro příjem fotek, videí a souborů (AirDrop)
+@app.post("/upload")
+def upload_file(file: UploadFile = File(...)):
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+    # Bezpečně vezme jen název souboru (bez případných cest)
+    original_name = os.path.basename(file.filename or "soubor")
+    name, ext = os.path.splitext(original_name)
+
+    # Pokud už soubor se stejným jménem existuje, přidá číslo (_1, _2...), aby ho nepřepsal
+    file_path = os.path.join(UPLOAD_DIR, original_name)
+    counter = 1
+    while os.path.exists(file_path):
+        file_path = os.path.join(UPLOAD_DIR, f"{name}_{counter}{ext}")
+        counter += 1
+
+    # Postupně zapisuje data na disk (zvládne bez problémů i velká videa)
+    with open(file_path, "wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+
+    saved_name = os.path.basename(file_path)
+    print(f"Přijat soubor z iPhonu: {saved_name}")
+    return {"status": "ok", "filename": saved_name}
 
 @app.websocket("/ws/mouse")
 async def mouse_websocket(websocket: WebSocket):
@@ -139,5 +171,6 @@ if __name__ == "__main__":
     print("=========================================")
     print("Windows server běží!")
     print(f"IP adresa PC: {ip}")
+    print(f"Přijaté soubory: {UPLOAD_DIR}")
     print("=========================================")
     uvicorn.run(app, host="0.0.0.0", port=8000)

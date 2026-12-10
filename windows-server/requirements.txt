@@ -3,3 +3,4 @@ uvicorn
 pyperclip
 pyautogui
 websockets
+python-multipart
