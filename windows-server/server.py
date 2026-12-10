@@ -1,19 +1,23 @@
+import io
 import os
 import shutil
 import socket
 import ctypes
 import time
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File
+import asyncio
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse, HTMLResponse
 from pydantic import BaseModel
 import pyperclip
 import pyautogui
+import mss
+from PIL import Image
 import uvicorn
 
 pyautogui.PAUSE = 0
 pyautogui.FAILSAFE = False
 
-# Složka ve Windows, kam se budou ukládat soubory z iPhonu (Stažené soubory\iLink)
 UPLOAD_DIR = os.path.join(os.path.expanduser("~"), "Downloads", "iLink")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
@@ -45,6 +49,18 @@ def get_local_ip():
     finally:
         s.close()
     return ip
+
+def capture_screen_jpeg(quality: int = 55) -> bytes:
+    """Vyfotí hlavní monitor, zmenší ho na HD rozlišení a převede na JPEG."""
+    with mss.mss() as sct:
+        # monitors[1] je hlavní monitor (monitors[0] jsou všechny monitory dohromady)
+        monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+        raw = sct.grab(monitor)
+        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        img.thumbnail((1280, 720))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality)
+        return buf.getvalue()
 
 @app.get("/")
 def status():
@@ -87,7 +103,6 @@ def control_pc(cmd: ControlCommand):
         return {"status": "ok", "action": "lock"}
 
     elif cmd.action == "open_uploads":
-        # Otevře na Windows okno Průzkumníka přímo ve složce s přijatými soubory
         os.makedirs(UPLOAD_DIR, exist_ok=True)
         os.startfile(UPLOAD_DIR)
         print(f"Otevřena složka: {UPLOAD_DIR}")
@@ -120,29 +135,83 @@ def type_text(data: TypeTextData):
     print(f"Napsáno na PC: {data.text}")
     return {"status": "ok"}
 
-# Nová adresa pro příjem fotek, videí a souborů (AirDrop)
 @app.post("/upload")
 def upload_file(file: UploadFile = File(...)):
     os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-    # Bezpečně vezme jen název souboru (bez případných cest)
     original_name = os.path.basename(file.filename or "soubor")
     name, ext = os.path.splitext(original_name)
 
-    # Pokud už soubor se stejným jménem existuje, přidá číslo (_1, _2...), aby ho nepřepsal
     file_path = os.path.join(UPLOAD_DIR, original_name)
     counter = 1
     while os.path.exists(file_path):
         file_path = os.path.join(UPLOAD_DIR, f"{name}_{counter}{ext}")
         counter += 1
 
-    # Postupně zapisuje data na disk (zvládne bez problémů i velká videa)
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
     saved_name = os.path.basename(file_path)
     print(f"Přijat soubor z iPhonu: {saved_name}")
     return {"status": "ok", "filename": saved_name}
+
+# Živý obrazový proud monitoru (MJPEG stream)
+@app.get("/screen/stream")
+async def screen_stream(request: Request):
+    async def frame_generator():
+        print("Přenos obrazovky spuštěn.")
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                frame = await asyncio.to_thread(capture_screen_jpeg)
+                yield (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
+                )
+                await asyncio.sleep(0.08)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            print("Přenos obrazovky ukončen.")
+
+    return StreamingResponse(
+        frame_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
+
+# Jednoduchá stránka, která obrazovku vycentruje a dovolí přiblížení prsty
+@app.get("/screen/view", response_class=HTMLResponse)
+def screen_view():
+    return """
+    <!DOCTYPE html>
+    <html>
+      <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes" />
+        <style>
+          html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            background-color: #000000;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+          }
+          img {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+          }
+        </style>
+      </head>
+      <body>
+        <img src="/screen/stream" alt="Obrazovka PC" />
+      </body>
+    </html>
+    """
 
 @app.websocket("/ws/mouse")
 async def mouse_websocket(websocket: WebSocket):

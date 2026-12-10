@@ -4,3 +4,5 @@ pyperclip
 pyautogui
 websockets
 python-multipart
+mss
+pillow

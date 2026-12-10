@@ -13,15 +13,18 @@ import * as Clipboard from 'expo-clipboard';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
+import { WebView } from 'react-native-webview';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('control');
+  const [activeTab, setActiveTab] = useState('control'); // 'control' | 'touchpad' | 'screen'
   const [pcIp, setPcIp] = useState('');
   const [status, setStatus] = useState('Zadej IP adresu svého PC');
   const [lastText, setLastText] = useState('');
   const [wsConnected, setWsConnected] = useState(false);
   const [textToType, setTextToType] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [streamPaused, setStreamPaused] = useState(false);
+  const [streamKey, setStreamKey] = useState(0);
 
   const wsRef = useRef(null);
   const lastPos = useRef({ x: 0, y: 0 });
@@ -185,7 +188,6 @@ export default function App() {
     }
   };
 
-  // Společná funkce pro odeslání souboru přes XMLHttpRequest (spolehlivé na iOS + ukazuje %)
   const uploadFileToPc = (uri, fileName, mimeType) => {
     return new Promise((resolve) => {
       const cleanIp = pcIp.trim();
@@ -241,7 +243,6 @@ export default function App() {
     });
   };
 
-  // Výběr fotky nebo videa z galerie iPhonu
   const pickAndSendMedia = async () => {
     try {
       setStatus('Otevírám galerii...');
@@ -275,7 +276,6 @@ export default function App() {
     }
   };
 
-  // Výběr libovolného dokumentu z aplikace Soubory v iPhonu
   const pickAndSendFile = async () => {
     try {
       setStatus('Otevírám Soubory...');
@@ -344,6 +344,8 @@ export default function App() {
     }
   };
 
+  const cleanIp = pcIp.trim();
+
   return (
     <View style={styles.root}>
       <View style={styles.header}>
@@ -359,12 +361,22 @@ export default function App() {
             style={[styles.tabButton, activeTab === 'touchpad' && styles.tabActive]}
             onPress={() => setActiveTab('touchpad')}
           >
-            <Text style={styles.tabText}>Touchpad & Psaní</Text>
+            <Text style={styles.tabText}>Touchpad</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.tabButton, activeTab === 'screen' && styles.tabActive]}
+            onPress={() => {
+              setStreamPaused(false);
+              setActiveTab('screen');
+            }}
+          >
+            <Text style={styles.tabText}>Obrazovka</Text>
           </TouchableOpacity>
         </View>
       </View>
 
-      {activeTab === 'control' ? (
+      {/* ZÁLOŽKA 1: Ovládání, Schránka a AirDrop */}
+      {activeTab === 'control' && (
         <ScrollView
           contentContainerStyle={styles.scrollContent}
           keyboardShouldPersistTaps="handled"
@@ -390,7 +402,6 @@ export default function App() {
             </TouchableOpacity>
           </View>
 
-          {/* Nová sekce: Vlastní AirDrop */}
           <Text style={styles.sectionTitle}>Poslat na PC (AirDrop)</Text>
           <View style={styles.row}>
             <TouchableOpacity
@@ -482,7 +493,10 @@ export default function App() {
             ) : null}
           </View>
         </ScrollView>
-      ) : (
+      )}
+
+      {/* ZÁLOŽKA 2: Touchpad a Klávesnice */}
+      {activeTab === 'touchpad' && (
         <View style={styles.touchpadContainer}>
           <View style={styles.connectionRow}>
             <View
@@ -555,6 +569,60 @@ export default function App() {
           </View>
         </View>
       )}
+
+      {/* ZÁLOŽKA 3: Živá obrazovka PC */}
+      {activeTab === 'screen' && (
+        <View style={styles.screenTabContainer}>
+          <View style={styles.screenToolbar}>
+            <TouchableOpacity
+              style={styles.screenBtn}
+              onPress={() => setStreamPaused((prev) => !prev)}
+            >
+              <Text style={styles.screenBtnText}>
+                {streamPaused ? '▶ Spustit přenos' : '⏸ Pozastavit'}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.screenBtn}
+              onPress={() => {
+                setStreamPaused(false);
+                setStreamKey((k) => k + 1);
+              }}
+            >
+              <Text style={styles.screenBtnText}>🔄 Obnovit</Text>
+            </TouchableOpacity>
+          </View>
+
+          {!cleanIp ? (
+            <View style={styles.screenPlaceholder}>
+              <Text style={styles.screenPlaceholderText}>
+                Nejdřív zadej IP adresu PC na záložce Ovládání.
+              </Text>
+            </View>
+          ) : streamPaused ? (
+            <View style={styles.screenPlaceholder}>
+              <Text style={styles.screenPlaceholderText}>
+                Přenos obrazovky je pozastaven.
+              </Text>
+            </View>
+          ) : (
+            <View style={styles.webViewWrapper}>
+              <WebView
+                key={`${cleanIp}-${streamKey}`}
+                source={{ uri: `http://${cleanIp}:8000/screen/view?t=${streamKey}` }}
+                style={styles.webView}
+                javaScriptEnabled={true}
+                scrollEnabled={true}
+                bounces={false}
+              />
+            </View>
+          )}
+
+          <Text style={styles.screenHint}>
+            Tip: Obrazovku PC můžeš přiblížit roztažením dvou prstů.
+          </Text>
+        </View>
+      )}
     </View>
   );
 }
@@ -566,7 +634,7 @@ const styles = StyleSheet.create({
     paddingTop: 58,
   },
   header: {
-    paddingHorizontal: 22,
+    paddingHorizontal: 18,
     paddingBottom: 14,
     borderBottomWidth: 1,
     borderBottomColor: '#222',
@@ -594,7 +662,7 @@ const styles = StyleSheet.create({
   },
   tabText: {
     color: '#ffffff',
-    fontSize: 15,
+    fontSize: 14,
     fontWeight: '600',
   },
   scrollContent: {
@@ -816,5 +884,62 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     borderWidth: 1,
     borderColor: '#3a3a3c',
+  },
+  screenTabContainer: {
+    flex: 1,
+    padding: 14,
+    paddingBottom: 28,
+  },
+  screenToolbar: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 12,
+  },
+  screenBtn: {
+    flex: 1,
+    backgroundColor: '#242426',
+    paddingVertical: 11,
+    borderRadius: 10,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#333336',
+  },
+  screenBtnText: {
+    color: '#ffffff',
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  webViewWrapper: {
+    flex: 1,
+    borderRadius: 14,
+    overflow: 'hidden',
+    backgroundColor: '#000000',
+    borderWidth: 1,
+    borderColor: '#2c2c2e',
+  },
+  webView: {
+    flex: 1,
+    backgroundColor: '#000000',
+  },
+  screenPlaceholder: {
+    flex: 1,
+    borderRadius: 14,
+    backgroundColor: '#1c1c1e',
+    borderWidth: 1,
+    borderColor: '#2c2c2e',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20,
+  },
+  screenPlaceholderText: {
+    color: '#8e8e93',
+    fontSize: 15,
+    textAlign: 'center',
+  },
+  screenHint: {
+    color: '#8e8e93',
+    fontSize: 12,
+    textAlign: 'center',
+    marginTop: 10,
   },
 });
