@@ -1,0 +1,13 @@
+# Node a Expo (obří složky, které se na GitHub nikdy nenahrávají)
+node_modules/
+.expo/
+dist/
+
+# Python pomocné soubory
+__pycache__/
+*.pyc
+venv/
+
+# Systémové soubory
+.DS_Store
+Thumbs.db
